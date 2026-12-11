@@ -3,7 +3,7 @@ on:
   push:
     branches: [repair/factor-lab-reliability-20260911]
   pull_request:
-    branches: [main, repair/factor-lab-reliability-20260911]
+    branches: [main, repair/factor-lab-reliability-20260911, build/monthly-readiness-20261211]
 permissions:
   contents: read
 jobs:
