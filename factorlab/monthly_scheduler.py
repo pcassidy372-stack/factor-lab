@@ -13,12 +13,16 @@ from uuid import uuid4
 from .monthly_producer import prepare_publication, require
 from .monthly_snapshot import capture_month, prior_month
 from .publications import PublicationStore
+from .monthly_readiness import IMMUTABLE_PUBLICATIONS
 
 MONTHLY_LOCK_NAMESPACE = 214012
 
 
-def _summary(publication, status, attempt_id):
+def _summary(publication, status, attempt_id, period):
+    begin, end = prior_month(period)
     return {'status': status, 'attempt_id': str(attempt_id),
+            'period_key': period, 'required_month_start': begin.isoformat(),
+            'required_month_end': end.isoformat(), 'source_contract': IMMUTABLE_PUBLICATIONS,
             'generation_id': str(publication['generation_id']),
             'asof': str(publication['asof']), 'available_at': str(publication['available_at']),
             'universe_rows': len(publication['universe']), 'factor_rows': len(publication['factors']),
@@ -88,7 +92,7 @@ def run_monthly_period(connect, period, source_revision, *, selection_event, vin
             cur.execute('''INSERT INTO fl_monthly_outcomes (attempt_id,status,generation_id)
                            VALUES (%s,%s,%s)''', (attempt_id, status, str(publication['generation_id'])))
         cx.commit()
-        return _summary(publication, status, attempt_id)
+        return _summary(publication, status, attempt_id, period)
     except BaseException:
         # No replay on an uncertain connection. Later lock owners reconcile starts.
         if attempt_id is not None and not cx.closed:

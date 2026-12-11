@@ -188,6 +188,29 @@ class PublicationStore:
         except PublicationError as exc:
             return {"status": "unavailable", "reason": str(exc), "asof": day(asof).isoformat(),
                     "trading_authority": False}
+        return self._readiness_report(p)
+
+    def readiness_for_generation(self, generation_id: UUID | str, *,
+                                 asof: date | str, cutoff: datetime | str) -> dict:
+        """Validate a caller's snapshot-selected immutable ID without reselecting.
+
+        A caller may select its calendar and latest generation in one read-only
+        snapshot. The immutable ID permits fresh-connection payload validation
+        without replacing that choice with an older or newly arrived generation.
+        This method never confirms a generation or creates an availability clock.
+        """
+        d, t = day(asof), instant(cutoff)
+        try:
+            p = self.load_id(generation_id)
+            require(day(p["asof"]) == d, "publication_required_asof_mismatch")
+            require(instant(p["available_at"]) <= t, "publication_after_information_cutoff")
+        except PublicationError as exc:
+            return {"status": "unavailable", "reason": str(exc), "asof": d.isoformat(),
+                    "trading_authority": False}
+        return self._readiness_report(p)
+
+    @staticmethod
+    def _readiness_report(p: dict) -> dict:
         coverage = {}
         for fid in CORE_FACTORS:
             panel = [f for f in p["factors"] if f["factor_id"] == fid]
