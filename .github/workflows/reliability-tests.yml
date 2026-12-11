@@ -3,7 +3,7 @@ on:
   push:
     branches: [repair/factor-lab-reliability-20260911]
   pull_request:
-    branches: [main]
+    branches: [main, repair/factor-lab-reliability-20260911]
 permissions:
   contents: read
 jobs:
@@ -51,6 +51,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Record actual regression commit and tree
+        run: |
+          git rev-parse HEAD > test-commit.txt
+          git rev-parse HEAD^{tree} > test-tree.txt
+          test "$(cat test-commit.txt)" = "${{ github.event.pull_request.head.sha || github.sha }}"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -61,5 +67,8 @@ jobs:
         if: always()
         with:
           name: factorlab-tests-pg${{ matrix.postgres }}
-          path: test-results.xml
+          path: |
+            test-results.xml
+            test-commit.txt
+            test-tree.txt
           retention-days: 7
