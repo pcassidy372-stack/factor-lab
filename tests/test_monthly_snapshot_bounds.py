@@ -55,6 +55,9 @@ class Cursor:
             self.rows, self.names = [self.connection.benchmark_sizes], ['document_bytes', 'payload_bytes', 'value_rows']
         elif 'pg_current_snapshot()' in sql:
             self.rows, self.names = [(self.connection.final, '77:77:')], ['clock', 'snapshot']
+        elif 'AS threshold_witness_rows' in sql:
+            count = 100 if args[0].isoformat() in self.connection.payload['month_grid'] else 0
+            self.rows, self.names = [(count,)], ['threshold_witness_rows']
         else:
             rows = self.connection.source_rows(sql)
             self.names = list(rows[0]) if rows else []
@@ -108,7 +111,7 @@ class Connection:
     def source_rows(self, sql):
         if 'SELECT max(d) AS d' in sql:
             return [dict(d=date.fromisoformat(value)) for value in self.payload['month_grid']]
-        if 'SELECT DISTINCT security_id FROM prices_raw_d' in sql:
+        if ') month_scope ORDER BY security_id' in sql:
             return [dict(security_id=value) for value in self.payload['security_ids']]
         if 'CROSS JOIN LATERAL' in sql:
             return self.payload['prices']
@@ -198,7 +201,8 @@ def test_limits_refuse_the_whole_capture_without_a_partial_snapshot(source, limi
     if 'max_bytes' in limits:
         assert not source.opened  # Qualified evidence alone exceeds this budget.
     else:
-        assert not any('CROSS JOIN LATERAL' in text for text, _, _ in source.opened[0].queries)
+        assert not any('SELECT s.security_id, p.d, p.close, p.volume' in text
+                       for text, _, _ in source.opened[0].queries)
 
 
 def test_final_serialized_snapshot_must_fit_not_only_fetched_source_rows(source):
@@ -266,6 +270,27 @@ def test_deadline_between_batches_refuses_and_closes_snapshot(source, monkeypatc
             capture_budget=budget(max_seconds=1))
     assert source.opened[-1].closed
     assert len(source.opened[-1].fetch_sizes) == 1
+
+
+def test_calendar_control_queries_obey_capture_deadline(source, monkeypatch):
+    clock = [0.]
+    monkeypatch.setattr(capture.time, 'monotonic', lambda: clock[0])
+    fetchone = Cursor.fetchone
+
+    def timed_fetchone(cur):
+        row = fetchone(cur)
+        if cur.names == ['threshold_witness_rows']:
+            clock[0] += .25
+        return row
+
+    monkeypatch.setattr(Cursor, 'fetchone', timed_fetchone)
+    with pytest.raises(PublicationError, match='capture_deadline_exceeded'):
+        source.run(capture_budget=budget(max_seconds=1))
+    cx = source.opened[-1]
+    assert cx.closed and all(cur.closed for cur in cx.cursors)
+    assert sum('AS threshold_witness_rows' in text for text, _, _ in cx.queries) == 4
+    assert not any(') month_scope ORDER BY security_id' in text for text, _, _ in cx.queries)
+    assert max(cx.timeout_values) <= 1000
 
 
 def test_statement_deadline_shrinks_before_server_fetches(source, monkeypatch):

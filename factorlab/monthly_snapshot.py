@@ -131,6 +131,86 @@ def _rows(cur, query, params=(), *, budget=None, scope=False):
     return output
 
 
+# Walk each distinct leading index key once without scanning its price history.
+# This relation is lazy: a calendar witness query can stop as soon as 100 raw
+# rows have been found. It is not restricted to current-month securities and
+# has no auxiliary historical-key cap. NULL keys are handled separately below
+# so the optimized queries retain the old raw-row semantics even without the
+# normal prices_raw_d primary-key constraints.
+_PRICE_KEYS_SQL = '''WITH RECURSIVE price_keys(security_id) AS (
+    (SELECT security_id FROM prices_raw_d WHERE security_id IS NOT NULL
+     ORDER BY security_id LIMIT 1)
+    UNION ALL
+    SELECT next_key.security_id FROM price_keys k CROSS JOIN LATERAL
+      (SELECT p.security_id FROM prices_raw_d p
+       WHERE p.security_id > k.security_id ORDER BY p.security_id LIMIT 1) next_key
+)'''
+
+_CALENDAR_WITNESS_SQL = _PRICE_KEYS_SQL + '''
+SELECT count(*) AS threshold_witness_rows FROM (
+    SELECT 1 FROM (
+        SELECT 1 FROM price_keys k CROSS JOIN LATERAL
+          (SELECT 1 FROM prices_raw_d p
+           WHERE p.security_id=k.security_id AND p.d=%s LIMIT 100) hit
+        UNION ALL
+        SELECT 1 FROM prices_raw_d WHERE security_id IS NULL AND d=%s
+    ) raw_rows LIMIT 100
+) witnesses'''
+
+_MONTH_SCOPE_SQL = _PRICE_KEYS_SQL + '''
+SELECT security_id FROM (
+    SELECT k.security_id FROM price_keys k WHERE EXISTS (
+        SELECT 1 FROM prices_raw_d p WHERE p.security_id=k.security_id
+        AND p.d >= %s AND p.d <= %s)
+    UNION ALL
+    SELECT NULL::integer WHERE EXISTS (
+        SELECT 1 FROM prices_raw_d WHERE security_id IS NULL
+        AND d >= %s AND d <= %s)
+) month_scope ORDER BY security_id'''
+
+
+def _price_calendar(cur, begin, end, *, budget=None):
+    """Exact last >=100-raw-row session in every one of the 13 required months.
+
+    Probe dates backwards using the existing (security_id,d) access path.
+    Witness counts are bounded internal control results, not captured payload
+    rows. Only the chosen 13 calendar rows consume the same row/byte budget as
+    before; there is no client-side materialization of historical price keys.
+    Every probe still obeys the remaining and inherited statement deadline.
+    """
+    month_end, reverse_grid = end, []
+    for _ in range(13):
+        month_start = (month_end - timedelta(days=1)).replace(day=1)
+        candidate = month_end - timedelta(days=1)
+        while candidate >= month_start:
+            if budget is not None:
+                budget.check(cur)
+            cur.execute(_CALENDAR_WITNESS_SQL, (candidate, candidate))
+            witnesses = cur.fetchone()[0]
+            if budget is not None:
+                budget.check()
+            if witnesses == 100:
+                row = {'d': candidate}
+                if budget is not None:
+                    budget.value(row, rows=1)
+                reverse_grid.append(row)
+                break
+            candidate -= timedelta(days=1)
+        else:
+            require(False, 'missing_monthly_price_calendar')
+        month_end = month_start
+    calendar = list(reversed(reverse_grid))
+    require(len(calendar) == 13 and calendar[-1]['d'] >= begin,
+            'missing_monthly_price_calendar')
+    return calendar
+
+
+def _month_scope(cur, begin, asof, *, budget=None):
+    """All raw IDs in begin..asof, independently of published membership."""
+    return _rows(cur, _MONTH_SCOPE_SQL, (begin, asof, begin, asof),
+                 budget=budget, scope=True)
+
+
 class _BoundedControlCursor:
     """Bound a fixed benchmark reader using a distinct timeout-control cursor."""
     def __init__(self, cursor, control, budget):
@@ -243,16 +323,10 @@ def capture_month(connect, period, *, selection_event, vintage_id, sue_evidence=
             require(readonly == 'on' and end <= now.date(), 'completed_month_required')
             # Preserve the legacy broad-market >=100-price session definition.
             # Do not select an arbitrary previous month when the requested one is absent.
-            grid_start = date(begin.year - 1, begin.month, 1)
-            calendar = _rows(cur, '''SELECT max(d) AS d FROM
-                (SELECT d FROM prices_raw_d WHERE d >= %s AND d < %s
-                 GROUP BY d HAVING count(*) >= 100) sessions
-                GROUP BY date_trunc('month', d) ORDER BY 1''', (grid_start, end), budget=budget)
-            require(len(calendar) == 13 and calendar[-1]['d'] >= begin, 'missing_monthly_price_calendar')
+            calendar = _price_calendar(cur, begin, end, budget=budget)
             asof = calendar[-1]['d']
             # Scope is independently queried before reading any payload rows.
-            scope = _rows(cur, '''SELECT DISTINCT security_id FROM prices_raw_d
-                WHERE d >= %s AND d <= %s ORDER BY security_id''', (begin, asof), budget=budget, scope=True)
+            scope = _month_scope(cur, begin, asof, budget=budget)
             ids = [r['security_id'] for r in scope]
             require(0 < len(ids) <= 100000, 'empty_or_oversized_month_scope')
             payload = dict(producer_version=PRODUCER_VERSION, asof=asof, month_grid=[r['d'] for r in calendar],

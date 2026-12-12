@@ -192,7 +192,7 @@ def test_read_snapshot_is_stable_across_concurrent_source_updates(database):
         def __exit__(self,*a): return self.c.__exit__(*a)
         def execute(self,text,args=()):
             self.c.execute(text,args)
-            if 'CROSS JOIN LATERAL' in text:
+            if 'SELECT s.security_id, p.d, p.close, p.volume' in text:
                 query(database,"UPDATE mktcap_m SET mktcap=900000000 WHERE security_id=1")
     class Connection:
         def __init__(self): self.cx=database()
@@ -213,7 +213,7 @@ def test_source_connection_rejects_writes_during_capture_and_closes(database):
         def __enter__(self): self.c.__enter__();return self
         def __exit__(self,*a): return self.c.__exit__(*a)
         def execute(self,text,args=()):
-            if 'CROSS JOIN LATERAL' in text:
+            if 'SELECT s.security_id, p.d, p.close, p.volume' in text:
                 self.c.execute("DELETE FROM prices_raw_d")
             self.c.execute(text,args)
     class Connection:
