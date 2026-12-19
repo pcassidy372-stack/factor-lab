@@ -8,6 +8,7 @@ this file and nothing else.
 import json
 import os
 import time
+import tempfile
 from pathlib import Path
 
 import requests
@@ -124,7 +125,19 @@ ENDPOINTS = {
 
 
 class FMPError(RuntimeError):
-    pass
+    def __init__(self, message, *, categories=()):
+        super().__init__(message)
+        self.categories = tuple(sorted(set(categories)))
+
+
+def _cache(resolution):
+    # Parallel clients may discover different routes. Never expose a partial JSON file.
+    with tempfile.NamedTemporaryFile(mode="w", dir=ART, delete=False) as f:
+        json.dump(resolution, f, indent=2)
+    try:
+        os.replace(f.name, RESOLUTION_FILE)
+    finally:
+        Path(f.name).unlink(missing_ok=True)
 
 
 class FMPClient:
@@ -152,9 +165,11 @@ class FMPClient:
             try:
                 r = requests.get(BASE + path, params={**params, "apikey": self.key}, timeout=60)
             except requests.exceptions.RequestException:
+                exhausted = 0
                 time.sleep(2 ** (attempt + 1))
                 continue
             if r.status_code == 429:
+                exhausted = 429
                 time.sleep(2 ** (attempt + 1))
                 continue
             try:
@@ -162,7 +177,7 @@ class FMPClient:
             except ValueError:
                 return r.status_code, None
             return r.status_code, data
-        return 429, None
+        return exhausted, None
 
     @staticmethod
     def _ok(status, data):
@@ -229,7 +244,7 @@ class FMPClient:
         if logical in self._resolution and self._resolution[logical] < len(candidates):
             i = self._resolution[logical]
             order = [i] + [j for j in order if j != i]
-        empty_ok, last = None, None
+        empty_ok, categories = None, []
         for i in order:
             tpath, tparams = candidates[i]
             try:
@@ -241,12 +256,16 @@ class FMPClient:
                 if self._size(data) > 0:
                     if self._resolution.get(logical) != i:
                         self._resolution[logical] = i
-                        RESOLUTION_FILE.write_text(json.dumps(self._resolution, indent=2))
+                        _cache(self._resolution)
                     rows = data["historical"] if isinstance(data, dict) and "historical" in data else data
                     return rows if isinstance(rows, list) else [rows]
                 if empty_ok is None:
                     empty_ok = i
-            last = (path, status)
-        if allow_empty and empty_ok is not None:
+            else:
+                categories.append({0: "transport", 401: "http401", 403: "http403",
+                                   429: "http429", 200: "invalid_payload"}.get(
+                                   status, "server" if status >= 500 else "other"))
+        if allow_empty and empty_ok is not None and not any(
+                c != "other" for c in categories):
             return []
-        raise FMPError("no candidate resolved for %s; last=%s" % (logical, last))
+        raise FMPError("no candidate resolved", categories=categories)

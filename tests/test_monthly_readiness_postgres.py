@@ -1,5 +1,5 @@
 """Readiness against the real immutable store in disposable PostgreSQL only."""
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 import pytest
 
@@ -29,7 +29,7 @@ def test_current_producer_publication_passes_without_new_attempt_or_receipt(data
     assert report["outcome"] == "publication_ready"
     assert report["selected_asof"] == "2020-08-31"
     assert report["evidence"]["publication"]["generation_id"] == result["generation_id"]
-    assert report["evidence"]["publication"]["available_at"] == publication["available_at"].isoformat()
+    assert report["evidence"]["publication"]["available_at"] == publication["available_at"].astimezone(timezone.utc).isoformat()
     assert result["required_month_start"] == "2020-08-01"
     assert result["required_month_end"] == "2020-09-01"
     assert result["source_contract"] == IMMUTABLE_PUBLICATIONS

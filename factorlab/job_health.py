@@ -22,6 +22,17 @@ class JobFailure(RuntimeError):
 def safe_error(exc: Exception) -> dict:
     """Never persist exception messages, SQL, request URLs, or child output."""
     result = {"error_type": type(exc).__name__}
+    categories = getattr(exc, "categories", ())
+    if isinstance(categories, tuple) and categories and all(
+            c in ("transport", "http401", "http403", "http429", "invalid_payload", "server", "other")
+            for c in categories):
+        result["error_code"] = "provider_" + "_".join(sorted(set(categories)))
+    if type(exc) is ValueError and len(exc.args) == 1 and isinstance(exc.args[0], str) and exc.args[0] in {
+            "statement_response_not_list", "statement_date_missing", "statement_identity_conflict",
+            "duplicate_statement_conflict", "issuer_id_required", "statement_limit", "invalid_period_end",
+            "statement_basis_missing", "statement_basis_conflict", "invalid_statement_number",
+            "missing_assets_or_diluted_shares", "regressed_latest_period", "stored_basis_conflict"}:
+        result["error_code"] = exc.args[0]
     state = getattr(exc, "pgcode", None)
     if isinstance(state, str) and re.fullmatch(r"[0-9A-Z]{5}", state):
         result["sqlstate"] = state
@@ -43,14 +54,36 @@ def checked_script(root: Path, script: str, timeout: int,
     except OSError as exc:
         raise JobFailure("child_start_failed", {"failed_stage": script}) from exc
     if result.returncode != 0:
-        raise JobFailure("child_failed", {"failed_stage": script,
-                                          "returncode": result.returncode})
+        detail = {"failed_stage": script, "returncode": result.returncode}
+        if script == "scripts/estimates_snapshot.py":
+            detail["estimates"] = estimate_counts(getattr(result, "stdout", ""))
+        raise JobFailure("child_failed", detail)
     return result
+
+
+def estimate_counts(stdout):
+    # Child output can contain arbitrary text. Only retain approved numeric counters.
+    try:
+        raw = json.loads(stdout)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if type(v) is int and v >= 0 and
+            k in {"expected", "ok", "empty", "cells", "error",
+                  "error_estimate_duplicate_conflict", "error_estimate_readback_conflict"}}
 
 
 def require_complete(job: str, detail: dict) -> None:
     """Actual errors prevent `ok`; nodata is distinct and does not certify coverage."""
     counts = detail.get("statements" if job == "weekly" else "prices", {})
+    if job == "daily" and "prices" in detail:
+        completed = counts.get("ok", 0) + counts.get("current", 0)
+        if completed <= 0 or completed + counts.get("nodata", 0) != counts.get("expected"):
+            raise JobFailure("incomplete_daily", detail)
+    if job == "weekly" and ("statements" not in detail or not counts.get("ok")
+                            or counts.get("ok") != counts.get("expected") or counts.get("held")):
+        raise JobFailure("incomplete_weekly", detail)
     if counts.get("error", 0) or counts.get("incomplete", 0):
         raise JobFailure("incomplete_" + job, detail)
     if detail.get("source_errors", 0):
@@ -86,6 +119,10 @@ def execute_job(db, job: str, key: str, fn: Callable, *, claim: Callable,
     try:
         detail = fn(db)
         require_complete(job, detail)
+        if job == "daily" and "prices" not in detail:
+            raise JobFailure("incomplete_daily", detail)
+        if job == "weekly" and not detail.get("estimates"):
+            raise JobFailure("missing_estimates", detail)
     except Exception as exc:
         detail = dict(exc.detail) if isinstance(exc, JobFailure) else {}
         detail.update(safe_error(exc))

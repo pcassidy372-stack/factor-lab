@@ -12,6 +12,7 @@ monthly (day >= 2, >= 13:00 UTC): mktcap top-up, one frozen raw-input
 Force locally: python scripts/incremental.py --force daily|weekly|monthly
 """
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -32,6 +33,8 @@ from factorlab.monthly_scheduler import run_monthly_period
 from factorlab.job_health import (JobFailure, checked_script, due_jobs,
                                   execute_job, require_complete, safe_error)
 from factorlab.weekly_fundamentals import ingest_security
+from factorlab.refresh_guard import refresh, checked_capture
+from factorlab.job_health import estimate_counts
 
 ROOT = Path(__file__).resolve().parent.parent
 NOW = datetime.now(timezone.utc)
@@ -40,9 +43,7 @@ TODAY = NOW.date().isoformat()
 
 def claim(db, job, key):
     def unit(cur):
-        cur.execute("""DELETE FROM job_log WHERE job=%s AND period_key=%s
-                       AND status='running' AND ran_at < now() - interval '6 hours'""",
-                    (job, key))
+        # A stale claim requires reconciliation. Age alone is not proof of a dead writer.
         cur.execute("""INSERT INTO job_log (job, period_key, status)
                        VALUES (%s,%s,'running') ON CONFLICT DO NOTHING""", (job, key))
         return cur.rowcount == 1
@@ -170,14 +171,15 @@ def job_daily(db):
                 tag = one(wc, wdb, sec, sym, last_d)
             except Exception as exc:
                 with lock:
-                    counts["error_" + safe_error(exc)["error_type"]] += 1
+                    err = safe_error(exc)
+                    counts["error_" + err.get("error_code", err["error_type"])] += 1
             with lock:
                 counts[tag] += 1
         wdb.close()
 
     with ThreadPoolExecutor(max_workers=6) as ex:
         list(ex.map(work, [targets[i::6] for i in range(6)]))
-    detail["prices"] = dict(counts)
+    detail["prices"] = dict(counts, expected=len(targets))
     return detail
 
 
@@ -191,7 +193,11 @@ def job_weekly(db):
                                  WHERE in_universe)"""), cur.fetchall())[1])
     if not members:
         raise JobFailure("empty_weekly_scope", {"statements": {}})
-    counts = defaultdict(int)
+    if (len({m[0] for m in members}) != len(members)
+            or len({m[1] for m in members}) != len(members)
+            or any(not m[1] for m in members)):
+        raise JobFailure("ambiguous_weekly_scope", {"statements": {"expected": len(members)}})
+    counts = defaultdict(int, expected=len(members), ok=0)
     lock = threading.Lock()
 
     def work(batch):
@@ -200,16 +206,20 @@ def job_weekly(db):
         try:
             for sec, sym, cik in batch:
                 try:
-                    outcomes = ingest_security(wc, wdb, sec, sym, cik)
+                    outcomes = ingest_security(wc, wdb, sec, sym, cik, strict=True)
+                    accepted = sum(outcomes[k] for k in ("new_vintages", "live_restatements", "unchanged"))
                     with lock:
                         for key, value in outcomes.items():
                             counts[key] += value
-                        counts["ok"] += 1
+                        if accepted and not outcomes["nodata"] and not outcomes["incomplete"]:
+                            counts["ok"] += 1
+                        else:
+                            counts["held"] += 1
                 except Exception as exc:
                     error = safe_error(exc)
                     with lock:
                         counts["error"] += 1
-                        counts["error_" + error["error_type"]] += 1
+                        counts["error_" + error.get("error_code", error["error_type"])] += 1
                         if "sqlstate" in error:
                             counts["sqlstate_" + error["sqlstate"]] += 1
         finally:
@@ -220,48 +230,28 @@ def job_weekly(db):
     detail["statements"] = dict(counts)
     # Estimates can accrue independently, but a statement error still fails the job.
     try:
-        checked_script(ROOT, "scripts/estimates_snapshot.py", 3600)
+        child = checked_script(ROOT, "scripts/estimates_snapshot.py", 3600)
     except JobFailure as exc:
         raise JobFailure(exc.code, dict(detail, **exc.detail)) from exc
-    detail["estimates"] = "completed"
+    estimates = detail["estimates"] = estimate_counts(child.stdout)
+    if (not estimates.get("ok") or estimates.get("error")
+            or estimates.get("cells", 0) < estimates["ok"]
+            or estimates["ok"] + estimates.get("empty", 0) != estimates.get("expected")):
+        raise JobFailure("invalid_estimates_receipt", detail)
     require_complete("weekly", detail)
+    if counts["ok"] != counts["expected"]:
+        raise JobFailure("incomplete_weekly", detail)
     return detail
 
 
-def refresh_monthly_mktcap(db):
-    detail = {}
-    c = FMPClient(min_interval=0.12)
-    f = (NOW.date() - timedelta(days=45)).isoformat()
-    rows = []
-    targets = active_secs(db)
-    for i, (sec, sym) in enumerate(targets):
-        if (i + 1) % 500 == 0:
-            print("  mktcap top-up ...%d/%d (%d cells)" % (i + 1, len(targets), len(rows)))
-        try:
-            data = c.get("mktcap_hist", symbol=sym, limit=60, date_from=f, date_to=TODAY,
-                         allow_empty=True)
-        except Exception as exc:
-            detail["source_errors"] = detail.get("source_errors", 0) + 1
-            detail["last_source_error"] = safe_error(exc)
-            continue
-        monthly = {}
-        for r in data:
-            d, v = r.get("date"), r.get("marketCap")
-            if d and v:
-                ym = d[:7]
-                if ym not in monthly or d > monthly[ym][0]:
-                    monthly[ym] = (d, float(v))
-        rows.extend((d, sec, v) for d, v in monthly.values())
-    rows = list({(d, sec): (d, sec, v) for d, sec, v in rows}.values())
-    require_complete("monthly", detail)
-    if not targets or not rows:
-        raise JobFailure("empty_monthly_scope", detail)
-    if rows:
-        db.safe(lambda cur: execute_values(cur, """INSERT INTO mktcap_m
-            (asof, security_id, mktcap) VALUES %s
-            ON CONFLICT (asof, security_id) DO UPDATE SET mktcap=EXCLUDED.mktcap""",
-            rows, page_size=2000))
-    detail["mktcap_cells"] = len(rows)
+def refresh_monthly_mktcap(db, period):
+    try:
+        detail = refresh(db, FMPClient(min_interval=0.12), period)
+    except JobFailure as exc:
+        print(json.dumps(dict(job="monthly_refresh", **safe_error(exc),
+                              counts=exc.detail)), flush=True)
+        raise
+    print(json.dumps(dict(job="monthly_refresh", counts=detail)), flush=True)
     return detail
 
 
@@ -271,18 +261,27 @@ def job_monthly(db, period=None, *, sue_evidence=None, research_cutoff=None):
     if sue_evidence is None:
         from factorlab.sue_use_contract import production_resolver
         production_resolver()
-    return run_monthly_period(conn, period or NOW.strftime("%Y-%m"),
+    key = period or NOW.strftime("%Y-%m")
+    receipt = {}
+    return run_monthly_period(conn, key,
         os.environ.get("FACTORLAB_CODE_SHA", ""),
         selection_event=os.environ.get("FACTORLAB_BENCHMARK_SELECTION", ""),
         vintage_id=os.environ.get("FACTORLAB_BENCHMARK_VINTAGE", ""),
         sue_evidence=sue_evidence, research_cutoff=research_cutoff,
-        refresh=lambda: refresh_monthly_mktcap(db))
+        refresh=lambda: receipt.update(refresh_monthly_mktcap(db, key)),
+        capture=lambda *a, **kw: checked_capture(receipt, *a, **kw))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--force", choices=("daily", "weekly", "monthly"))
     args = parser.parse_args(argv)
+    files = ("scripts/incremental.py", "scripts/estimates_snapshot.py",
+             "factorlab/fmp_client.py", "factorlab/weekly_fundamentals.py",
+             "factorlab/job_health.py", "factorlab/refresh_guard.py")
+    print(json.dumps({"executing_sha256": {
+        p: hashlib.sha256((ROOT / p).read_bytes()).hexdigest() for p in files
+    }}, sort_keys=True), flush=True)
     due = due_jobs(NOW, args.force)
     if not due:
         print("nothing due (utc=%s)" % NOW.isoformat())

@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import date
+from math import isfinite
+import re
 
 
 INSERT_SQL = """
@@ -55,7 +57,7 @@ def curated_hash(values: dict) -> str:
 
 
 def persist_period(db, security_id: int, period_end: str,
-                   ir: dict, br: dict, cr: dict) -> str:
+                   ir: dict, br: dict, cr: dict, *, cursor=None) -> str:
     values = curate(ir, br, cr)
     fingerprint = curated_hash(values)
     accepted = ir.get("acceptedDate")
@@ -87,10 +89,12 @@ def persist_period(db, security_id: int, period_end: str,
             raise RuntimeError("vintage_insert_not_confirmed")
         return "live_restatements" if previous else "new_vintages"
 
+    if cursor is not None:
+        return unit(cursor)
     return db.atomic(unit)  # Return counters only after a successful commit.
 
 
-def ingest_security(client, db, security_id: int, symbol: str, cik) -> dict:
+def ingest_security(client, db, security_id: int, symbol: str, cik, *, strict=False) -> dict:
     expected_cik = str(cik or "").lstrip("0")
     statements = {}
     for logical in ("income_q", "balance_q", "cashflow_q"):
@@ -106,13 +110,15 @@ def ingest_security(client, db, security_id: int, symbol: str, cik) -> dict:
             if expected_cik and actual_cik and actual_cik != expected_cik:
                 raise ValueError("statement_identity_conflict")
             by = statements.setdefault(period_end, {})
-            if logical in by and by[logical] != row:
+            if logical in by and (strict or by[logical] != row):
                 raise ValueError("duplicate_statement_conflict")
             by[logical] = row
     outcomes = {"new_vintages": 0, "live_restatements": 0, "unchanged": 0,
                 "incomplete": 0, "nodata": 0}
     if not statements:
         outcomes["nodata"] = 1
+    if strict and statements:
+        return _checked_batch(db, security_id, symbol, expected_cik, statements, outcomes)
     for period_end, by in sorted(statements.items()):
         if set(by) != {"income_q", "balance_q", "cashflow_q"}:
             outcomes["incomplete"] += 1
@@ -121,3 +127,57 @@ def ingest_security(client, db, security_id: int, symbol: str, cik) -> dict:
                              by["balance_q"], by["cashflow_q"])
         outcomes[tag] += 1
     return outcomes
+
+
+def _checked_batch(db, security_id, symbol, cik, statements, outcomes):
+    """Validate all three feeds before writing. Commit both periods together."""
+    missing = sum(len(group) != 3 for group in statements.values())
+    if missing:
+        outcomes["incomplete"] = missing
+        return outcomes
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", cik):
+        raise ValueError("issuer_id_required")
+    if len(statements) > 2:
+        raise ValueError("statement_limit")
+    periods = []
+    for end, group in sorted(statements.items()):
+        ir, br, cr = (group[k] for k in ("income_q", "balance_q", "cashflow_q"))
+        if end != date.fromisoformat(end).isoformat() or date.fromisoformat(end) > date.today():
+            raise ValueError("invalid_period_end")
+        identity = (ir.get("period"), str(ir.get("fiscalYear")), ir.get("reportedCurrency"))
+        if (identity[0] not in ("Q1", "Q2", "Q3", "Q4")
+                or not re.fullmatch(r"[0-9]{4}", identity[1])
+                or not re.fullmatch(r"[A-Z]{3}", identity[2] or "")):
+            raise ValueError("statement_basis_missing")
+        for row in (ir, br, cr):
+            if row.get("symbol") != symbol or str(row.get("cik") or "").lstrip("0") != cik:
+                raise ValueError("statement_identity_conflict")
+            if (row.get("period"), str(row.get("fiscalYear")), row.get("reportedCurrency")) != identity:
+                raise ValueError("statement_basis_conflict")
+        values = curate(ir, br, cr)
+        if any(type(v) not in (int, float) or not isfinite(v)
+               for v in values.values() if v is not None):
+            raise ValueError("invalid_statement_number")
+        if ((values["total_assets"] or 0) <= 0 or (ir.get("weightedAverageShsOutDil") or 0) <= 0):
+            raise ValueError("missing_assets_or_diluted_shares")
+        periods.append((end, ir, br, cr))
+
+    def write(cur):
+        cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (1179403349, security_id))
+        cur.execute("SELECT max(fiscal_period_end) FROM fundamentals_q WHERE security_id=%s",
+                    (security_id,))
+        latest, = cur.fetchone()
+        if latest and latest.isoformat() > periods[-1][0]:
+            raise ValueError("regressed_latest_period")
+        for end, ir, br, cr in periods:
+            cur.execute("""SELECT period,currency FROM fundamentals_q
+                           WHERE security_id=%s AND fiscal_period_end=%s
+                           ORDER BY vintage_id DESC LIMIT 1""", (security_id, end))
+            prior = cur.fetchone()
+            if prior and prior != (ir["period"], ir["reportedCurrency"]):
+                raise ValueError("stored_basis_conflict")
+            tag = persist_period(db, security_id, end, ir, br, cr, cursor=cur)
+            outcomes[tag] += 1
+        return outcomes
+
+    return db.atomic(write)
